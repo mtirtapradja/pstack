@@ -1,0 +1,99 @@
+name: Sync Upstream pstack (poteto/plugins)
+
+on:
+  schedule:
+    # Every Monday at 09:00 WIB (02:00 UTC)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-pstack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mtirtapradja/pstack
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync pstack/ from poteto/plugins main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          rm -rf /tmp/upstream-plugins
+          git clone --depth 1 --branch main https://github.com/poteto/plugins.git /tmp/upstream-plugins
+
+          UPSTREAM_SHA=$(git -C /tmp/upstream-plugins rev-parse --short HEAD)
+          UPSTREAM_MSG=$(git -C /tmp/upstream-plugins log -1 --pretty=%s)
+
+          if [ ! -d /tmp/upstream-plugins/pstack ]; then
+            echo "ERROR: pstack/ directory not found in poteto/plugins"
+            exit 1
+          fi
+
+          SYNC_BRANCH="sync/upstream-pstack"
+          git checkout -B "$SYNC_BRANCH" origin/main
+
+          # Sync upstream pstack/ while preserving Antigravity-specific files
+          rsync -a --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='plugin.json' \
+            --exclude='README.md' \
+            --exclude='skills/setup-pstack/SKILL.md' \
+            --exclude='skills/automate-me/SKILL.md' \
+            --exclude='skills/reflect/SKILL.md' \
+            /tmp/upstream-plugins/pstack/ ./
+
+          # Check if any synced files changed
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Already up to date with poteto/plugins pstack/ (${UPSTREAM_SHA})."
+            exit 0
+          fi
+
+          # Check whether any Antigravity-adapted files also changed upstream (for reviewer visibility)
+          ADAPTED_NOTES=""
+          for f in README.md skills/setup-pstack/SKILL.md skills/automate-me/SKILL.md skills/reflect/SKILL.md; do
+            if [ -f "/tmp/upstream-plugins/pstack/$f" ] && ! diff -q "$f" "/tmp/upstream-plugins/pstack/$f" >/dev/null 2>&1; then
+              ADAPTED_NOTES="${ADAPTED_NOTES}"$'\n'"- \`${f}\` (preserved Antigravity version; compare with upstream if needed)"
+            fi
+          done
+
+          CHANGED_FILES=$(git status --short)
+
+          git add -A
+          git commit -m "chore: sync pstack from poteto/plugins (${UPSTREAM_SHA})"
+          git push --force origin "$SYNC_BRANCH"
+
+          PR_TITLE="chore: sync pstack from poteto/plugins (${UPSTREAM_SHA})"
+          PR_BODY=$(cat <<EOF
+          ## Upstream Sync from \`poteto/plugins\` (\`main\`, \`pstack/\`)
+
+          - **Upstream HEAD**: [\`${UPSTREAM_SHA}\`](https://github.com/poteto/plugins/commit/${UPSTREAM_SHA}) — ${UPSTREAM_MSG}
+          - **Antigravity manifest**: \`plugin.json\` preserved automatically.
+
+          ### Changed files
+          \`\`\`
+          ${CHANGED_FILES}
+          \`\`\`
+
+          ### Antigravity-adapted files preserved${ADAPTED_NOTES:-$'\n'- None}
+          EOF
+          )
+
+          EXISTING_PR=$(gh pr list --head "$SYNC_BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$PR_TITLE" --body "$PR_BODY"
+            echo "Updated existing PR #${EXISTING_PR}"
+          else
+            gh pr create --base main --head "$SYNC_BRANCH" --title "$PR_TITLE" --body "$PR_BODY"
+          fi
